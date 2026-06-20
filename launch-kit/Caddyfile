@@ -1,0 +1,14 @@
+# Automatic HTTPS for all four hostnames. Domains come from .env (must resolve to this host;
+# ports 80 + 443 reachable). Caddy obtains + renews Let's Encrypt certificates automatically.
+{$API_DOMAIN} {
+	reverse_proxy core-api:8080
+}
+{$WWW_DOMAIN} {
+	reverse_proxy landing:3000
+}
+{$APP_DOMAIN} {
+	reverse_proxy dashboard:80
+}
+{$CONSOLE_DOMAIN} {
+	reverse_proxy console:80
+}

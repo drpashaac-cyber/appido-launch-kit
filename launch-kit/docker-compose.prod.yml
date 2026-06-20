@@ -1,0 +1,133 @@
+# APPIDO — one-box production stack. Fill .env, point DNS at this host, then: ./launch.sh
+# Brings up Postgres + Redis + LiteLLM + the API + workers + all three frontends + Caddy (auto-HTTPS).
+name: appido
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-appido}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-appido}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-appido}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    volumes: [redisdata:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  litellm:
+    image: ghcr.io/berriai/litellm:main-latest
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+    volumes:
+      - ./backend/infra/litellm/config.yaml:/app/config.yaml:ro
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY in .env}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-appido}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-appido}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+
+  # One-shot: apply migrations 0000..NNNN, then exit.
+  migrate:
+    build: { context: ./backend, dockerfile: services/core-api/Dockerfile }
+    depends_on:
+      postgres: { condition: service_healthy }
+    env_file: .env
+    command: ["npm", "run", "migrate"]
+    restart: "no"
+
+  # One-shot: create/repair the platform owner (uses OWNER_EMAIL + OWNER_PASSWORD), then exit.
+  create-owner:
+    build: { context: ./backend, dockerfile: services/core-api/Dockerfile }
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    env_file: .env
+    command: ["npm", "run", "-w", "@appido/db", "create-owner"]
+    restart: "no"
+
+  core-api:
+    build: { context: ./backend, dockerfile: services/core-api/Dockerfile }
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      create-owner: { condition: service_completed_successfully }
+    env_file: .env
+    environment:
+      LITELLM_BASE_URL: http://litellm:4000
+    expose: ["8080"]
+
+  workers:
+    build: { context: ./backend, dockerfile: services/workers/Dockerfile }
+    restart: unless-stopped
+    depends_on:
+      redis: { condition: service_healthy }
+      core-api: { condition: service_started }
+    env_file: .env
+    environment:
+      LITELLM_BASE_URL: http://litellm:4000
+
+  landing:
+    build:
+      context: ./landing
+      args:
+        NEXT_PUBLIC_APP_URL: https://${APP_DOMAIN}
+        APPIDO_API_BASE: https://${API_DOMAIN}
+    restart: unless-stopped
+    environment:
+      APPIDO_API_BASE: https://${API_DOMAIN}
+      NEXT_PUBLIC_APP_URL: https://${APP_DOMAIN}
+    expose: ["3000"]
+
+  dashboard:
+    build:
+      context: ./dashboard
+      args:
+        APPIDO_API_BASE: https://${API_DOMAIN}
+    restart: unless-stopped
+    expose: ["80"]
+
+  console:
+    build:
+      context: ./console
+      args:
+        APPIDO_API_BASE: https://${API_DOMAIN}
+    restart: unless-stopped
+    expose: ["80"]
+
+  # Reverse proxy + automatic HTTPS (Let's Encrypt) for all four hostnames.
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: [core-api, landing, dashboard, console]
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    environment:
+      API_DOMAIN: ${API_DOMAIN}
+      WWW_DOMAIN: ${WWW_DOMAIN}
+      APP_DOMAIN: ${APP_DOMAIN}
+      CONSOLE_DOMAIN: ${CONSOLE_DOMAIN}
+
+volumes:
+  pgdata: {}
+  redisdata: {}
+  caddy_data: {}
+  caddy_config: {}
